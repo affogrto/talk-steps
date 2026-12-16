@@ -173,3 +173,4 @@ dialog h2 { margin: 0; }
   .bubble { max-width: 94%; }
   .sub .ghost { flex: 1 1 40%; }
 }
+.small-notice { font-size: .82rem; }

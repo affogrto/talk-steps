@@ -41,20 +41,45 @@
     return voices.find((v) => v.lang === "en-US") || voices[0];
   }
 
+  // iOS 16.4+ の Audio Session API。再生専用にしておくと消音スイッチの影響を受けにくくなる
+  function setAudioSession(type) {
+    try { if (navigator.audioSession) navigator.audioSession.type = type; } catch {}
+  }
+
+  // iOS は「ボタンを押した瞬間」に一度読み上げないと音が出ないため、最初のタップで無音の読み上げをしておく
+  let unlocked = false;
+  function unlockSpeech() {
+    if (unlocked || !synth) return;
+    unlocked = true;
+    setAudioSession("playback");
+    const u = new SpeechSynthesisUtterance(" ");
+    u.volume = 0;
+    synth.speak(u);
+  }
+  document.addEventListener("touchend", unlockSpeech, { once: true, capture: true });
+  document.addEventListener("click", unlockSpeech, { once: true, capture: true });
+
   function speak(text, opts = {}) {
     if (!synth) return Promise.resolve();
+    unlocked = true;
+    setAudioSession("playback");
     const busy = synth.speaking || synth.pending;
-    synth.cancel();
-    return new Promise((resolve) => setTimeout(() => {
+    if (busy) synth.cancel();
+    if (synth.paused) synth.resume(); // iOS で一時停止状態のまま固まることがあるため
+    return new Promise((resolve) => {
       const u = new SpeechSynthesisUtterance(text.replace(/\.\.\./g, ","));
       u.lang = "en-US";
       const v = pickVoice();
       if (v) u.voice = v;
       const base = settings.rate === "auto" ? (cur.level ? cur.level.rate : 0.85) : Number(settings.rate);
       u.rate = opts.slow ? Math.min(base, 0.6) : base;
+      u.volume = 1;
       u.onend = u.onerror = () => resolve();
-      synth.speak(u);
-    }, busy ? 120 : 0)); // iOS Safari は cancel 直後の speak が無視されることがあるため少し待つ
+      // 何も再生していない時はタップと同じタイミングで即再生（iOS で音が出る条件）。
+      // 再生中に止めた直後だけ、iOS が新しい読み上げを無視しないよう少し待つ。
+      if (busy) setTimeout(() => synth.speak(u), 120);
+      else synth.speak(u);
+    });
   }
 
   // ---------- 音声認識 ----------
@@ -98,6 +123,7 @@
   async function listen(onInterim) {
     if (!SR) throw new Error("unsupported");
     userStopped = false;
+    setAudioSession("play-and-record");
     if (synth && (synth.speaking || synth.pending)) {
       synth.cancel();
       await new Promise((r) => setTimeout(r, 400));
@@ -197,6 +223,7 @@
       return `<p class="notice">この接続（http）ではマイクが使えません。https のアドレスで開くと声で練習できます。今は「書いて答える」「選択肢」で練習できます。</p>`;
     if (!SR)
       return `<p class="notice">このブラウザは音声認識に対応していないため、答えは「書いて答える」「選択肢」で入力します。声で練習するには、${ios ? "iPhone では <b>Safari</b>" : "<b>Chrome</b>（Android・PC）または <b>Safari</b>"} で開いてください。</p>`;
+    if (IOS) return `<p class="notice small-notice">🔈 読み上げの音が出ない時は、iPhone の<b>消音モード（マナーモード）をオフ</b>にして、音量を上げてください。右上の ⚙︎ から音声テストができます。</p>`;
     return "";
   }
 
@@ -504,6 +531,7 @@
     store.settings = settings;
     save();
   });
+  document.getElementById("testBtn").onclick = () => speak("Hello! Can you hear me?");
   document.getElementById("resetBtn").onclick = () => {
     if (confirm("クリア記録をすべて消しますか？")) {
       store.stars = {};
