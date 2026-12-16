@@ -174,3 +174,4 @@ dialog h2 { margin: 0; }
   .sub .ghost { flex: 1 1 40%; }
 }
 .small-notice { font-size: .82rem; }
+.diag { margin-top: 6px; font-size: .72rem; color: var(--muted); font-family: ui-monospace, monospace; word-break: break-all; }

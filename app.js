@@ -41,17 +41,11 @@
     return voices.find((v) => v.lang === "en-US") || voices[0];
   }
 
-  // iOS 16.4+ の Audio Session API。再生専用にしておくと消音スイッチの影響を受けにくくなる
-  function setAudioSession(type) {
-    try { if (navigator.audioSession) navigator.audioSession.type = type; } catch {}
-  }
-
   // iOS は「ボタンを押した瞬間」に一度読み上げないと音が出ないため、最初のタップで無音の読み上げをしておく
   let unlocked = false;
   function unlockSpeech() {
     if (unlocked || !synth) return;
     unlocked = true;
-    setAudioSession("playback");
     const u = new SpeechSynthesisUtterance(" ");
     u.volume = 0;
     synth.speak(u);
@@ -62,7 +56,6 @@
   function speak(text, opts = {}) {
     if (!synth) return Promise.resolve();
     unlocked = true;
-    setAudioSession("playback");
     const busy = synth.speaking || synth.pending;
     if (busy) synth.cancel();
     if (synth.paused) synth.resume(); // iOS で一時停止状態のまま固まることがあるため
@@ -90,7 +83,9 @@
 
   // 1回分の聞き取り。iOS Safari は読み上げ直後や設定によって "aborted" になることがあるので、
   // 読み上げ中ならいったん止めて少し待ち、aborted のときは設定を簡単にして自動で再試行する。
-  function listenOnce(onInterim, simple) {
+  // 1回分の聞き取り。onStatus(段階, テキスト) で進み具合を画面に出す。
+  // trace に起きたイベントを記録し、うまくいかなかった時の原因調べに使う。
+  function listenOnce(onStatus, simple, trace) {
     return new Promise((resolve, reject) => {
       const r = new SR();
       rec = r;
@@ -101,39 +96,46 @@
       let finals = [];
       let interim = "";
       let failed = null;
+      const mark = (name) => trace.push(name);
+      r.onstart = () => { mark("start"); onStatus("start"); };
+      r.onaudiostart = () => { mark("audio"); onStatus("audio"); };
+      r.onsoundstart = () => { mark("sound"); };
+      r.onspeechstart = () => { mark("speech"); onStatus("speech"); };
       r.onresult = (e) => {
+        mark("result");
         for (let i = e.resultIndex; i < e.results.length; i++) {
           const res = e.results[i];
           if (res.isFinal) finals = Array.from(res).map((a) => a.transcript).filter(Boolean);
-          else { interim = res[0].transcript; onInterim && onInterim(interim); }
+          else interim = res[0].transcript;
         }
+        onStatus("text", finals[0] || interim);
       };
-      r.onerror = (e) => { failed = e.error || "error"; };
+      r.onerror = (e) => { failed = e.error || "error"; mark("error:" + failed); };
       r.onend = () => {
+        mark("end");
         if (rec === r) rec = null;
         // 途中でタップして止めた時など、確定結果がなければ途中経過を使う
         if (!finals.length && interim) finals = [interim];
         if (failed && !(failed === "aborted" && finals.length)) reject(new Error(failed));
         else resolve(finals);
       };
-      try { r.start(); } catch (err) { if (rec === r) rec = null; reject(err); }
+      try { r.start(); } catch (err) { mark("throw:" + err.name); if (rec === r) rec = null; reject(new Error(err.name || "start-failed")); }
     });
   }
 
-  async function listen(onInterim) {
+  async function listen(onStatus, trace) {
     if (!SR) throw new Error("unsupported");
     userStopped = false;
-    setAudioSession("play-and-record");
-    if (synth && (synth.speaking || synth.pending)) {
-      synth.cancel();
-      await new Promise((r) => setTimeout(r, 400));
-    }
+    // 読み上げ中なら止める。iOS はタップと同じタイミングで start しないと失敗しやすいので待たずに開始し、
+    // 中断（aborted）された時だけ少し待って再試行する。
+    if (synth && (synth.speaking || synth.pending)) synth.cancel();
     for (let attempt = 0; ; attempt++) {
       try {
-        return await listenOnce(onInterim, attempt > 0);
+        return await listenOnce(onStatus, attempt > 0, trace);
       } catch (e) {
         if (e.message !== "aborted" || userStopped || attempt >= 2) throw e;
-        await new Promise((r) => setTimeout(r, 500));
+        trace.push("retry");
+        await new Promise((r) => setTimeout(r, 600));
       }
     }
   }
@@ -324,7 +326,7 @@
     const dock = document.getElementById("dock");
     dock.innerHTML = `
       <div class="tip"><b>💡 ヒント</b> ${esc(turn.tip)}</div>
-      ${state.msg ? `<div class="msg ${state.kind || ""}">${state.msg}${state.dictation ? `<button class="ghost dict" id="dictBtn">🎤 キーボードの音声入力で答える</button>` : ""}</div>` : ""}
+      ${state.msg ? `<div class="msg ${state.kind || ""}">${state.msg}${state.dictation ? `<button class="ghost dict" id="dictBtn">⌨️🎤 キーボードの音声入力で答える</button>` : ""}</div>` : ""}
       <div id="model" class="model ${cur.help ? "" : "hidden"}">
         <div class="label">お手本 <button class="mini" id="playModel">▶ 聞く</button></div>
         <div class="en">${esc(turn.u.en)}</div><div class="ja">${esc(turn.u.ja)}</div>
@@ -342,7 +344,7 @@
         <button class="mic" id="mic" ${SR ? "" : "disabled"}>🎤 話して答える</button>
         <div class="sub">
           <button class="ghost" id="choiceBtn">🔢 選択肢</button>
-          <button class="ghost" id="typeBtn">⌨️ 書いて答える</button>
+          <button class="ghost" id="typeBtn">${IOS ? "⌨️ 書く／キーボードの🎤" : "⌨️ 書いて答える"}</button>
           <button class="ghost" id="helpBtn">📖 お手本</button>
           <button class="ghost" id="skipBtn">スキップ</button>
         </div>
@@ -380,12 +382,24 @@
     const live = document.getElementById("live");
     if (rec) { stopListening(); return; }
     mic.classList.add("on");
-    mic.textContent = "● 聞いています…（タップで終了）";
-    live.textContent = "";
+    mic.textContent = "● 準備中…";
+    live.textContent = "マイクを起動しています…";
+    const trace = [];
+    const onStatus = (stage, text) => {
+      if (stage === "start" || stage === "audio") { mic.textContent = "● 話してください（終わったらタップ）"; live.textContent = "🎙 マイクON — 英語で話してください"; }
+      if (stage === "speech") live.textContent = "👂 声を聞き取っています…";
+      if (stage === "text" && text) live.textContent = "「" + text + "」";
+    };
+    const diag = () => `<div class="diag">確認用: ${esc(trace.join(" → ") || "反応なし")}</div>`;
     try {
-      const alts = await listen((t) => { live.textContent = t; });
+      const alts = await listen(onStatus, trace);
       if (!alts.length) {
-        renderDock(turn, { msg: "声が聞き取れませんでした。もう一度ボタンを押して話してみましょう。", kind: "warn" });
+        const heard = trace.includes("speech") || trace.includes("sound");
+        renderDock(turn, {
+          kind: "warn", dictation: IOS,
+          msg: (heard ? "声は届いていますが、英語として聞き取れませんでした。少しはっきり、ゆっくり話してみましょう。"
+                      : "マイクに声が届いていないようです。もう一度🎤を押して、すぐに話し始めてみましょう。") + diag(),
+        });
         return;
       }
       judge(turn, alts, "voice");
@@ -397,8 +411,8 @@
                : "マイクの使用が許可されていません。ブラウザの設定でマイクを許可してください。")
         : err === "no-speech" ? "声が聞き取れませんでした。もう一度どうぞ。"
         : err === "network" ? "音声認識にはインターネット接続が必要です。オフラインの時は「書いて答える」「選択肢」を使ってください。"
-        : `マイクがうまく動きませんでした（${esc(err)}）。下の「🎤 キーボードの音声入力で答える」も試してみてください。`;
-      renderDock(turn, { msg: m, kind: "warn", dictation: err !== "no-speech" });
+        : `マイクがうまく動きませんでした（${esc(err)}）。`;
+      renderDock(turn, { msg: m + diag(), kind: "warn", dictation: err !== "no-speech" || IOS });
     }
   }
 

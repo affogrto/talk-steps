@@ -1,5 +1,5 @@
 // オフラインでも使えるようにファイルをキャッシュする
-const CACHE = "talksteps-v4";
+const CACHE = "talksteps-v5";
 const FILES = ["./", "index.html", "style.css", "app.js", "data.js", "manifest.webmanifest",
   "assets/icon-180.png", "assets/icon-192.png", "assets/icon-512.png"];
 
