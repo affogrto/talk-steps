@@ -78,16 +78,22 @@
   // ---------- 音声認識 ----------
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-  let rec = null;
+  let rec = null;          // 聞き取り中のインスタンス（聞き取り中でなければ null）
+  let shared = null;       // 前回うまく終わったインスタンス。iOS では使い回した方が安定することがある
   let userStopped = false;
+  let preferFresh = false; // 使い回しで固まり、新しいインスタンスで成功したら次から最初に新しいものを使う
 
-  // 1回分の聞き取り。iOS Safari は読み上げ直後や設定によって "aborted" になることがあるので、
-  // 読み上げ中ならいったん止めて少し待ち、aborted のときは設定を簡単にして自動で再試行する。
   // 1回分の聞き取り。onStatus(段階, テキスト) で進み具合を画面に出す。
   // trace に起きたイベントを記録し、うまくいかなかった時の原因調べに使う。
-  function listenOnce(onStatus, simple, trace) {
+  // iOS Safari は 2回目以降の start で何のイベントも返さず固まることがあるため、
+  // 一定時間 start しなければ「stuck」として打ち切り、新しいインスタンスでやり直す。
+  function listenOnce(onStatus, simple, trace, fresh) {
     return new Promise((resolve, reject) => {
-      const r = new SR();
+      if (fresh || !shared) {
+        if (shared) { try { shared.abort(); } catch {} }
+        shared = new SR();
+      }
+      const r = shared;
       rec = r;
       r.lang = "en-US";
       r.continuous = false;
@@ -96,12 +102,23 @@
       let finals = [];
       let interim = "";
       let failed = null;
+      let started = false;
+      let done = false;
       const mark = (name) => trace.push(name);
-      r.onstart = () => { mark("start"); onStatus("start"); };
-      r.onaudiostart = () => { mark("audio"); onStatus("audio"); };
+      const finish = (fn) => {
+        if (done) return;
+        done = true;
+        clearTimeout(watchdog);
+        clearTimeout(maxTime);
+        if (rec === r) rec = null;
+        fn();
+      };
+      r.onstart = () => { started = true; mark("start"); onStatus("start"); };
+      r.onaudiostart = () => { started = true; mark("audio"); onStatus("audio"); };
       r.onsoundstart = () => { mark("sound"); };
       r.onspeechstart = () => { mark("speech"); onStatus("speech"); };
       r.onresult = (e) => {
+        started = true;
         mark("result");
         for (let i = e.resultIndex; i < e.results.length; i++) {
           const res = e.results[i];
@@ -111,35 +128,65 @@
         onStatus("text", finals[0] || interim);
       };
       r.onerror = (e) => { failed = e.error || "error"; mark("error:" + failed); };
-      r.onend = () => {
+      r.onend = () => finish(() => {
         mark("end");
-        if (rec === r) rec = null;
         // 途中でタップして止めた時など、確定結果がなければ途中経過を使う
         if (!finals.length && interim) finals = [interim];
-        if (failed && !(failed === "aborted" && finals.length)) reject(new Error(failed));
-        else resolve(finals);
-      };
-      try { r.start(); } catch (err) { mark("throw:" + err.name); if (rec === r) rec = null; reject(new Error(err.name || "start-failed")); }
+        if (failed && !(failed === "aborted" && finals.length)) {
+          shared = null; // 失敗したインスタンスは使い回さない
+          reject(new Error(failed));
+        } else resolve(finals);
+      });
+      // 固まり対策：3秒たっても始まらなければ打ち切る
+      const watchdog = setTimeout(() => {
+        if (started) return;
+        finish(() => {
+          mark("stuck");
+          try { r.abort(); } catch {}
+          shared = null;
+          reject(new Error("stuck"));
+        });
+      }, 3000);
+      // 終わらないまま聞き続けるのを防ぐ（20秒で区切る）
+      const maxTime = setTimeout(() => { try { r.stop(); } catch {} }, 20000);
+      r._forceEnd = () => r.onend && r.onend();
+      try { r.start(); }
+      catch (err) {
+        finish(() => { mark("throw:" + err.name); shared = null; reject(new Error(err.name === "InvalidStateError" ? "stuck" : err.name || "start-failed")); });
+      }
     });
   }
 
   async function listen(onStatus, trace) {
     if (!SR) throw new Error("unsupported");
     userStopped = false;
-    // 読み上げ中なら止める。iOS はタップと同じタイミングで start しないと失敗しやすいので待たずに開始し、
-    // 中断（aborted）された時だけ少し待って再試行する。
+    // 読み上げ中なら止める。iOS はタップと同じタイミングで start しないと失敗しやすいので待たずに開始する。
     if (synth && (synth.speaking || synth.pending)) synth.cancel();
     for (let attempt = 0; ; attempt++) {
       try {
-        return await listenOnce(onStatus, attempt > 0, trace);
+        const fresh = attempt > 0 || preferFresh;
+        const result = await listenOnce(onStatus, attempt > 0, trace, fresh);
+        if (attempt > 0 && trace.includes("stuck")) preferFresh = true;
+        return result;
       } catch (e) {
-        if (e.message !== "aborted" || userStopped || attempt >= 2) throw e;
+        const retryable = e.message === "aborted" || e.message === "stuck";
+        if (!retryable || userStopped || attempt >= 2) throw e;
         trace.push("retry");
-        await new Promise((r) => setTimeout(r, 600));
+        onStatus("retry");
+        await new Promise((r) => setTimeout(r, 400));
       }
     }
   }
-  function stopListening() { if (rec) { userStopped = true; rec.stop(); } }
+  // 止める。iOS で stop しても終了の合図が来ない時は 1.5 秒後に強制的に終わらせる
+  function stopListening() {
+    if (!rec) return;
+    userStopped = true;
+    const r = rec;
+    try { r.stop(); } catch {}
+    setTimeout(() => {
+      if (rec === r) { try { r.abort(); } catch {} r._forceEnd && r._forceEnd(); }
+    }, 1500);
+  }
 
   // ---------- 判定 ----------
   const CONTRACTIONS = [
@@ -388,6 +435,7 @@
     const onStatus = (stage, text) => {
       if (stage === "start" || stage === "audio") { mic.textContent = "● 話してください（終わったらタップ）"; live.textContent = "🎙 マイクON — 英語で話してください"; }
       if (stage === "speech") live.textContent = "👂 声を聞き取っています…";
+      if (stage === "retry") { mic.textContent = "● 準備中…"; live.textContent = "マイクをもう一度起動しています…"; }
       if (stage === "text" && text) live.textContent = "「" + text + "」";
     };
     const diag = () => `<div class="diag">確認用: ${esc(trace.join(" → ") || "反応なし")}</div>`;
@@ -411,6 +459,7 @@
                : "マイクの使用が許可されていません。ブラウザの設定でマイクを許可してください。")
         : err === "no-speech" ? "声が聞き取れませんでした。もう一度どうぞ。"
         : err === "network" ? "音声認識にはインターネット接続が必要です。オフラインの時は「書いて答える」「選択肢」を使ってください。"
+        : err === "stuck" ? "マイクが反応しませんでした。もう一度🎤を押してください。続く場合はページを再読み込みするか、「⌨️ 書く／キーボードの🎤」を使ってください。"
         : `マイクがうまく動きませんでした（${esc(err)}）。`;
       renderDock(turn, { msg: m + diag(), kind: "warn", dictation: err !== "no-speech" || IOS });
     }
