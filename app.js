@@ -59,27 +59,59 @@
 
   // ---------- 音声認識 ----------
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
   let rec = null;
-  function listen(onInterim) {
+  let userStopped = false;
+
+  // 1回分の聞き取り。iOS Safari は読み上げ直後や設定によって "aborted" になることがあるので、
+  // 読み上げ中ならいったん止めて少し待ち、aborted のときは設定を簡単にして自動で再試行する。
+  function listenOnce(onInterim, simple) {
     return new Promise((resolve, reject) => {
-      if (!SR) return reject(new Error("unsupported"));
-      if (synth) synth.cancel();
-      rec = new SR();
-      rec.lang = "en-US";
-      rec.interimResults = true;
-      rec.maxAlternatives = 3;
+      const r = new SR();
+      rec = r;
+      r.lang = "en-US";
+      r.continuous = false;
+      r.interimResults = !simple;
+      r.maxAlternatives = simple || IOS ? 1 : 3;
       let finals = [];
-      rec.onresult = (e) => {
-        const r = e.results[e.results.length - 1];
-        if (r.isFinal) finals = Array.from(r).map((a) => a.transcript);
-        else onInterim && onInterim(r[0].transcript);
+      let interim = "";
+      let failed = null;
+      r.onresult = (e) => {
+        for (let i = e.resultIndex; i < e.results.length; i++) {
+          const res = e.results[i];
+          if (res.isFinal) finals = Array.from(res).map((a) => a.transcript).filter(Boolean);
+          else { interim = res[0].transcript; onInterim && onInterim(interim); }
+        }
       };
-      rec.onerror = (e) => reject(new Error(e.error || "error"));
-      rec.onend = () => { rec = null; resolve(finals); };
-      rec.start();
+      r.onerror = (e) => { failed = e.error || "error"; };
+      r.onend = () => {
+        if (rec === r) rec = null;
+        // 途中でタップして止めた時など、確定結果がなければ途中経過を使う
+        if (!finals.length && interim) finals = [interim];
+        if (failed && !(failed === "aborted" && finals.length)) reject(new Error(failed));
+        else resolve(finals);
+      };
+      try { r.start(); } catch (err) { if (rec === r) rec = null; reject(err); }
     });
   }
-  function stopListening() { if (rec) rec.stop(); }
+
+  async function listen(onInterim) {
+    if (!SR) throw new Error("unsupported");
+    userStopped = false;
+    if (synth && (synth.speaking || synth.pending)) {
+      synth.cancel();
+      await new Promise((r) => setTimeout(r, 400));
+    }
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await listenOnce(onInterim, attempt > 0);
+      } catch (e) {
+        if (e.message !== "aborted" || userStopped || attempt >= 2) throw e;
+        await new Promise((r) => setTimeout(r, 500));
+      }
+    }
+  }
+  function stopListening() { if (rec) { userStopped = true; rec.stop(); } }
 
   // ---------- 判定 ----------
   const CONTRACTIONS = [
@@ -265,15 +297,18 @@
     const dock = document.getElementById("dock");
     dock.innerHTML = `
       <div class="tip"><b>💡 ヒント</b> ${esc(turn.tip)}</div>
-      ${state.msg ? `<div class="msg ${state.kind || ""}">${state.msg}</div>` : ""}
+      ${state.msg ? `<div class="msg ${state.kind || ""}">${state.msg}${state.dictation ? `<button class="ghost dict" id="dictBtn">🎤 キーボードの音声入力で答える</button>` : ""}</div>` : ""}
       <div id="model" class="model ${cur.help ? "" : "hidden"}">
         <div class="label">お手本 <button class="mini" id="playModel">▶ 聞く</button></div>
         <div class="en">${esc(turn.u.en)}</div><div class="ja">${esc(turn.u.ja)}</div>
       </div>
       <div id="choices" class="choices hidden"></div>
-      <div id="typebox" class="typebox hidden">
-        <input id="typed" type="text" placeholder="英語で入力…" autocomplete="off" autocapitalize="off">
-        <button class="primary" id="send">送信</button>
+      <div id="typebox" class="typebox-wrap hidden">
+        <div class="typebox">
+          <input id="typed" type="text" lang="en" placeholder="英語で入力…" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send">
+          <button class="primary" id="send">送信</button>
+        </div>
+        ${IOS ? `<div class="dict-hint">声で入力するには：キーボードを <b>English</b> に切り替えて、右下の <b>🎤</b> をタップして話し、終わったら「送信」。</div>` : ""}
       </div>
       <div class="live" id="live"></div>
       <div class="actions">
@@ -296,6 +331,11 @@
       if (v) judge(turn, [v], "type");
     };
     document.getElementById("send").onclick = send;
+    const dictBtn = document.getElementById("dictBtn");
+    if (dictBtn) dictBtn.onclick = () => {
+      document.getElementById("typebox").classList.remove("hidden");
+      document.getElementById("typed").focus();
+    };
     document.getElementById("typed").onkeydown = (e) => { if (e.key === "Enter" && !e.isComposing) send(); };
     document.getElementById("choiceBtn").onclick = () => showChoices(turn);
     document.getElementById("helpBtn").onclick = () => {
@@ -323,12 +363,15 @@
       }
       judge(turn, alts, "voice");
     } catch (e) {
-      const m = e.message === "not-allowed" || e.message === "service-not-allowed"
-        ? "マイクの使用が許可されていません。ブラウザの設定でマイクを許可してください。"
-        : e.message === "no-speech" ? "声が聞き取れませんでした。もう一度どうぞ。"
-        : e.message === "network" ? "音声認識にはインターネット接続が必要です。オフラインの時は「書いて答える」「選択肢」を使ってください。"
-        : "音声認識でエラーが起きました（" + e.message + "）。「書いて答える」も使えます。";
-      renderDock(turn, { msg: m, kind: "warn" });
+      const err = e.message;
+      if (err === "aborted" && userStopped) { renderDock(turn); return; }
+      const m = err === "not-allowed" || err === "service-not-allowed"
+        ? (IOS ? "マイクか音声入力が許可されていません。iPhone の「設定 → アプリ → Safari → マイク」を許可し、「設定 → 一般 → キーボード → 音声入力」をオンにしてください。"
+               : "マイクの使用が許可されていません。ブラウザの設定でマイクを許可してください。")
+        : err === "no-speech" ? "声が聞き取れませんでした。もう一度どうぞ。"
+        : err === "network" ? "音声認識にはインターネット接続が必要です。オフラインの時は「書いて答える」「選択肢」を使ってください。"
+        : `マイクがうまく動きませんでした（${esc(err)}）。下の「🎤 キーボードの音声入力で答える」も試してみてください。`;
+      renderDock(turn, { msg: m, kind: "warn", dictation: err !== "no-speech" });
     }
   }
 

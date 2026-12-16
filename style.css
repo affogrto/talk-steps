@@ -126,7 +126,10 @@ main { max-width: 680px; margin: 0 auto; padding: 20px 16px 220px; }
 .choice { text-align: left; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; font-weight: 600; }
 .choice:hover { border-color: var(--accent); }
 .choice.wrong { border-color: var(--ng); color: var(--ng); text-decoration: line-through; }
-.typebox { display: flex; gap: 8px; margin-bottom: 8px; }
+.typebox-wrap { margin-bottom: 8px; }
+.typebox { display: flex; gap: 8px; }
+.dict-hint { font-size: .78rem; color: var(--muted); line-height: 1.6; margin-top: 6px; }
+.msg .dict { display: block; width: 100%; margin-top: 8px; font-weight: 700; color: var(--accent); }
 .typebox input { flex: 1; min-width: 0; font: inherit; font-size: 16px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: #fff; }
 .live { min-height: 1.2em; text-align: center; color: var(--muted); font-style: italic; font-size: .9rem; margin-bottom: 6px; }
 .actions { display: grid; gap: 8px; }
