@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Talk Steps — 英会話れんしゅう</title>
+  <meta name="theme-color" content="#f6f3ec">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Talk Steps">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="assets/app-icon.svg">
+  <link rel="apple-touch-icon" href="assets/icon-180.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <button class="back" id="back" hidden aria-label="もどる">‹ もどる</button>
+    <div class="brand">Talk Steps</div>
+    <button class="icon-btn" id="settingsBtn" aria-label="設定">⚙︎</button>
+  </header>
+  <main id="app"></main>
+
+  <dialog id="settings">
+    <form method="dialog">
+      <h2>設定</h2>
+      <label class="row">読み上げの速さ
+        <select id="rateSel">
+          <option value="auto">レベルに合わせる</option>
+          <option value="0.6">とてもゆっくり</option>
+          <option value="0.8">ゆっくり</option>
+          <option value="1">ふつう</option>
+        </select>
+      </label>
+      <label class="row">声
+        <select id="voiceSel"></select>
+      </label>
+      <label class="row check"><input type="checkbox" id="autoplay" checked> 相手のセリフを自動で読み上げる</label>
+      <button class="ghost danger" type="button" id="resetBtn">学習記録をリセット</button>
+      <button class="primary">閉じる</button>
+    </form>
+  </dialog>
+
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+  <script>
+    if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
+      navigator.serviceWorker.register("sw.js");
+    }
+  </script>
+</body>
+</html>
